@@ -1,0 +1,68 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card">
+  <h2>重建草稿 #{{ rb.id }}</h2>
+  <table>
+    <tr><th>状态</th><td>
+      {% if rb.status == 'pending' %}<span class="warn">待核对</span>
+      {% elif rb.status == 'published' %}<span class="ok">已发布</span>
+      {% else %}<span class="warn">重建失败</span>{% endif %}
+    </td></tr>
+    <tr><th>生成时间</th><td>{{ rb.created_at }}</td></tr>
+    <tr><th>起算日</th><td>{{ rb.start_date }}（此前历史照原表保留，自前一日控股状态接续）</td></tr>
+    <tr><th>所据控股版</th><td>{{ 'v' ~ rb.base_version if rb.base_version is not none else '空表' }}</td></tr>
+    <tr><th>现行控股版</th><td>{{ 'v' ~ current_version if current_version is not none else '空表' }}</td></tr>
+    <tr><th>交割文件</th><td>{{ rb.filename }}（{{ rb.delivery_rows }} 笔）</td></tr>
+    {% if rb.message %}
+    <tr><th>说明</th><td class="muted" style="white-space:pre-line">{{ rb.message }}</td></tr>
+    {% endif %}
+  </table>
+  {% if stale %}
+  <p class="warn">所据控股版已换下（现行为 {{ 'v' ~ current_version if current_version is not none else '空表' }}）：
+    发布将被拒绝，请按现行控股表重新生成。</p>
+  {% endif %}
+  {% if rb.status == 'pending' %}
+  <form class="inline" method="post" action="{{ url_for('publish_rebuild', rid=rb.id) }}"
+        onsubmit="return confirm('确认核对无误，将重建结果发布为新的控股版本？');">
+    <button class="btn" type="submit">核对无误，发布</button>
+  </form>
+  {% endif %}
+</div>
+
+{% if chain_log %}
+<div class="card">
+  <h3>交割串接明细（当日从交割前状态出发串完全部交割，仅最后一笔结果从当天生效）</h3>
+  <table>
+    <tr><th>交割日</th><th>子公司</th><th>交割前状态</th><th>串接顺序</th><th>当日生效</th></tr>
+    {% for log in chain_log %}
+    <tr>
+      <td>{{ log.day }}</td>
+      <td>{{ log.sub }}</td>
+      <td>{{ log.pre or '无控股方' }}</td>
+      <td class="chain">{% for s in log.steps %}{{ s.no }}：{{ s.before or '空白' }} → {{ s.after or '空白' }}{% if not loop.last %}，{% endif %}{% endfor %}</td>
+      <td>{{ log.result or '无控股方' }}</td>
+    </tr>
+    {% endfor %}
+  </table>
+</div>
+{% endif %}
+
+{% if rows %}
+<div class="card">
+  <h3>重建后的控股区间（含首不含尾；生效止空 = 至今）</h3>
+  <table>
+    <tr><th>子公司</th><th>控股方</th><th>生效起</th><th>生效止</th><th>来源</th></tr>
+    {% for r in rows %}
+    <tr>
+      <td>{{ r.subsidiary }}</td>
+      <td>{{ r.controller }}</td>
+      <td>{{ r.start_date }}</td>
+      <td>{{ r.end_date or '（至今）' }}</td>
+      <td>{{ r.origin }}</td>
+    </tr>
+    {% endfor %}
+  </table>
+</div>
+{% endif %}
+<p><a href="{{ url_for('rebuild_home') }}">← 返回重建列表</a></p>
+{% endblock %}

@@ -28,7 +28,8 @@
 </style>
 </head>
 <body>
-<header><a href="{{ url_for('index') }}"><b>采购复核 · 投标方最终控股核查</b></a></header>
+<header><a href="{{ url_for('index') }}"><b>采购复核 · 投标方最终控股核查</b></a>
+  <span style="float:right;font-size:14px"><a href="{{ url_for('index') }}">换报与核查</a> · <a href="{{ url_for('rebuild_home') }}">控股重建</a></span></header>
 <main>
 {% with messages = get_flashed_messages(with_categories=true) %}
   {% for cat, msg in messages %}<div class="flash-{{ cat }}">{{ msg }}</div>{% endfor %}

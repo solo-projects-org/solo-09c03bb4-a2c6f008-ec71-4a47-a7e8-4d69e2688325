@@ -64,6 +64,18 @@
 </div>
 
 <div class="card">
+  <h2>控股历史重建（交割流水）</h2>
+  <p>登记机关补录股权交割流水后，到 <a href="{{ url_for('rebuild_home') }}">控股重建</a>
+    页填起算日、上传自当天起的全量交割 CSV，生成草稿并核对后发布为新的控股版；
+    发布时若所据控股版已换下会提示重新生成。</p>
+  <p class="muted">
+    交割样例下载：
+    <a href="{{ url_for('download_sample', filename='deliveries_v1.csv') }}">deliveries_v1.csv</a>（可重建并发布，起算日 2024-06-01）、
+    <a href="{{ url_for('download_sample', filename='deliveries_bad.csv') }}">deliveries_bad.csv</a>（演示失败：无法串接 / 顺序不唯一）
+  </p>
+</div>
+
+<div class="card">
   <h2>标包列表（当前台账）</h2>
   {% if packages %}
   <table>

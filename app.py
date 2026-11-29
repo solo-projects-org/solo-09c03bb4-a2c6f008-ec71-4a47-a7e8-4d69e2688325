@@ -7,9 +7,17 @@
   校验失败注明日期和企业，旧表继续生效。
 - 核查页在同一读事务内取两张表的当前版本，保证开标信息、控股链与版号
   来自核查期间同时生效的两张表；控股换报后重查旧标包即使用更正后的历史。
+- 控股历史可按登记机关补录的交割流水重建：填起算日、上传自当天起的全量
+  交割 CSV（唯一交割号、交割日、子公司、交割前后控股方，空白=无控股方）。
+  起算日前历史照原表保留，自前一日控股状态接续；同一子公司一天至多 8 笔，
+  当日交割须从交割前状态串成唯一顺序，仅最后一笔结果从当天生效；无法确定
+  唯一顺序时指出企业和日期。重建生成含首不含尾区间并沿用控股表校验，
+  先存草稿供经办人核对，发布才换版；发布时若所据控股版已换下则拒绝并提示
+  重新生成。生成、核对期间照常换报、查标包；重建或发布失败，核查仍用现行表。
 """
 import csv
 import io
+import json
 import os
 import sqlite3
 import sys
@@ -57,6 +65,25 @@ CREATE TABLE IF NOT EXISTS control_rows(
   start_date TEXT NOT NULL,          -- 含首
   end_date TEXT                      -- 不含尾；NULL = 至今
 );
+CREATE TABLE IF NOT EXISTS rebuilds(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  created_at TEXT NOT NULL,
+  start_date TEXT NOT NULL,          -- 起算日
+  base_version INTEGER,              -- 所据控股版号；NULL = 基于空表
+  filename TEXT,
+  delivery_rows INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL,              -- pending / published / failed
+  message TEXT,
+  detail TEXT                        -- 交割串接明细 JSON
+);
+CREATE TABLE IF NOT EXISTS rebuild_rows(
+  rebuild_id INTEGER NOT NULL,
+  subsidiary TEXT NOT NULL,
+  controller TEXT NOT NULL,
+  start_date TEXT NOT NULL,          -- 含首
+  end_date TEXT,                     -- 不含尾；NULL = 至今
+  origin TEXT NOT NULL               -- 保留 / 截断 / 生成
+);
 """
 
 TABLES = {
@@ -86,7 +113,19 @@ SAMPLES = {
 SAMPLE_FILES = {
     "ledger_v1.csv", "ledger_v2.csv",
     "control_v1.csv", "control_v2.csv", "control_bad.csv",
+    "deliveries_v1.csv", "deliveries_bad.csv",
 }
+
+# 交割流水 CSV 列别名（空白交割前/后控股方 = 无控股方）
+DELIVERY_ALIASES = {
+    "delivery_no": ["交割号", "交割编号", "交割单号", "delivery_no", "delivery_id"],
+    "delivery_date": ["交割日", "交割日期", "日期", "delivery_date", "date"],
+    "subsidiary": ["子公司", "子企业", "subsidiary"],
+    "before": ["交割前控股方", "原控股方", "before_controller", "prev_controller"],
+    "after": ["交割后控股方", "新控股方", "after_controller", "new_controller"],
+}
+REBUILD_SAMPLES = {"deliveries_v1": "deliveries_v1.csv"}
+MAX_DELIVERIES_PER_DAY = 8
 
 
 def db_path():
@@ -218,6 +257,15 @@ def validate_control(recs):
         rows.append({"sub": sub, "ctl": ctl, "start": s, "end": e})
     if errors:
         return None, errors
+    errors = check_control_rows(rows)
+    return (rows if not errors else None), errors
+
+
+def check_control_rows(rows):
+    """控股表整体校验（换报与重建共用）：同一企业同一日期至多一个控股方
+    （区间含首不含尾，跨年按区间判定）；任一日期不得形成控股环。
+    rows: [{"sub", "ctl", "start"(date), "end"(date|None)}]，返回错误列表。"""
+    errors = []
 
     # 1) 同一企业同一日期至多一个控股方（区间含首不含尾，跨年按区间判定）
     by_sub = defaultdict(list)
@@ -250,7 +298,239 @@ def validate_control(recs):
             if key not in seen_cycles:
                 seen_cycles.add(key)
                 errors.append(f"{d.isoformat()}：控股环 {' → '.join(cyc)}（任一日期形成控股环均须退回）")
-    return (rows if not errors else None), errors
+    return errors
+
+
+# ---------------------------------------------------------------- 交割重建
+
+def parse_deliveries(recs):
+    """交割流水行级校验。返回 (deliveries, errors)；空白交割前/后控股方记为 None。"""
+    deliveries, errors = [], []
+    seen = {}
+    for r in recs:
+        no, sub = r["delivery_no"], r["subsidiary"]
+        if not no:
+            errors.append(f"第{r['_lineno']}行：交割号为空")
+            continue
+        if no in seen:
+            errors.append(f"第{r['_lineno']}行：交割号 {no} 与第{seen[no]}行重复")
+            continue
+        if not sub:
+            errors.append(f"第{r['_lineno']}行：子公司为空")
+            continue
+        try:
+            d = parse_date(r["delivery_date"])
+        except ValueError:
+            errors.append(f"第{r['_lineno']}行：交割日格式无效（{r['delivery_date']}），应为 YYYY-MM-DD")
+            continue
+        seen[no] = r["_lineno"]
+        deliveries.append({"no": no, "day": d, "sub": sub,
+                           "before": r["before"] or None,
+                           "after": r["after"] or None,
+                           "lineno": r["_lineno"]})
+    return deliveries, errors
+
+
+def find_chains(deliveries, pre):
+    """枚举某日某子公司全部交割的串接顺序：首笔的交割前控股方须等于 pre
+    （前一日的控股状态），之后每笔的交割前控股方须等于前一笔的交割后控股方。
+    返回按「交割前→后值序列」去重后的顺序（至多记录 2 条即够判定）：
+    [(值序列, 交割号序列), ...]。0 条 = 无法串接；>1 条 = 顺序不唯一。"""
+    found, seen = [], set()
+
+    def dfs(state, remaining, vals, ids):
+        if len(found) > 1:
+            return
+        if not remaining:
+            if vals not in seen:
+                seen.add(vals)
+                found.append((vals, tuple(ids)))
+            return
+        for i, d in enumerate(remaining):
+            if d["before"] == state:
+                dfs(d["after"], remaining[:i] + remaining[i + 1:],
+                    vals + ((d["before"], d["after"]),), ids + [d["no"]])
+
+    dfs(pre, list(deliveries), (), [])
+    return found
+
+
+def merge_adjacent(rows):
+    """合并同一子公司首尾相接且控股方相同的相邻区间。"""
+    by_sub = defaultdict(list)
+    for r in rows:
+        by_sub[r["sub"]].append(dict(r))
+    out = []
+    for sub in sorted(by_sub):
+        ivs = sorted(by_sub[sub], key=lambda x: (x["start"], x["end"] or INF))
+        for iv in ivs:
+            if (out and out[-1]["sub"] == sub and out[-1]["ctl"] == iv["ctl"]
+                    and out[-1]["end"] is not None and out[-1]["end"] == iv["start"]):
+                out[-1]["end"] = iv["end"]
+            else:
+                out.append(iv)
+    return out
+
+
+def tag_origins(rows, base_rows, start):
+    """标注每条区间来源：与基版完全相同的为「保留」；起于起算日前但结束
+    被改动的为「截断」；其余（起于起算日及以后）为「生成」。"""
+    base_keys = {(b["sub"], b["ctl"], b["start"], b["end"]) for b in base_rows}
+    for r in rows:
+        if (r["sub"], r["ctl"], r["start"], r["end"]) in base_keys:
+            r["origin"] = "保留"
+        elif r["start"] < start:
+            r["origin"] = "截断"
+        else:
+            r["origin"] = "生成"
+
+
+def rebuild_control(start, deliveries, base_rows):
+    """按交割流水重建控股历史。
+
+    start: 起算日（date）；deliveries: parse_deliveries 的结果；
+    base_rows: 现行控股表 [{"sub","ctl","start","end"}]。
+    返回 (new_rows, chain_log, errors)。new_rows 为含 origin 标注的区间；
+    chain_log 为逐日逐子公司的串接明细（供经办人核对）。"""
+    errors = []
+    for d in deliveries:
+        if d["day"] < start:
+            errors.append(f"交割 {d['no']}（第{d['lineno']}行）：交割日 "
+                          f"{d['day'].isoformat()} 早于起算日 {start.isoformat()}")
+    if errors:
+        return None, [], errors
+
+    by_pair = defaultdict(list)
+    for d in deliveries:
+        by_pair[(d["sub"], d["day"])].append(d)
+    for (sub, day), ds in sorted(by_pair.items(), key=lambda kv: (kv[0][1], kv[0][0])):
+        if len(ds) > MAX_DELIVERIES_PER_DAY:
+            errors.append(f"{day.isoformat()}：企业 {sub} 当日交割 {len(ds)} 笔，"
+                          f"超过每日 {MAX_DELIVERIES_PER_DAY} 笔上限")
+    if errors:
+        return None, [], errors
+
+    # 起算日前一日的控股状态（现行表已经校验，同一企业同日至多一条）
+    prev_day = start - timedelta(days=1)
+    init_state = {}
+    for r in base_rows:
+        if r["start"] <= prev_day and (r["end"] is None or prev_day < r["end"]):
+            init_state[r["sub"]] = r["ctl"]
+
+    # 逐日从交割前状态出发串接；仅最后一笔的交割后控股方从当天生效
+    state = dict(init_state)
+    changes = defaultdict(list)  # sub -> [(day, 新控股方)]，仅记结果有变化的日子
+    chain_log = []
+    by_day = defaultdict(list)
+    for d in deliveries:
+        by_day[d["day"]].append(d)
+    for day in sorted(by_day):
+        subs = defaultdict(list)
+        for d in by_day[day]:
+            subs[d["sub"]].append(d)
+        for sub in sorted(subs):
+            ds = subs[sub]
+            pre = state.get(sub)
+            nos = "、".join(sorted(d["no"] for d in ds))
+            chains = find_chains(ds, pre)
+            if not chains:
+                errors.append(f"{day.isoformat()}：企业 {sub} 当日交割无法从交割前状态"
+                              f"（{pre or '无控股方'}）串成完整顺序（交割号：{nos}）")
+                continue
+            if len(chains) > 1:
+                errors.append(f"{day.isoformat()}：企业 {sub} 当日交割顺序不唯一，"
+                              f"无法确定唯一顺序（交割号：{nos}）")
+                continue
+            ids = chains[0][1]
+            by_no = {d["no"]: d for d in ds}
+            steps = [{"no": no, "before": by_no[no]["before"], "after": by_no[no]["after"]}
+                     for no in ids]
+            result = steps[-1]["after"] if steps else pre
+            chain_log.append({"day": day.isoformat(), "sub": sub,
+                              "pre": pre, "steps": steps, "result": result})
+            if result != pre:
+                changes[sub].append((day, result))
+            state[sub] = result
+    if errors:
+        return None, chain_log, errors
+
+    # 起算日前的历史照原表保留（跨过起算日的区间截断到起算日）；
+    # 起算日及以后的旧区间由重建取代
+    new_rows = []
+    for r in base_rows:
+        if r["end"] is not None and r["end"] <= start:
+            new_rows.append(dict(r))
+        elif r["start"] < start:
+            new_rows.append({"sub": r["sub"], "ctl": r["ctl"],
+                             "start": r["start"], "end": start})
+    # 自前一日状态接续，按交割结果分段生成区间（含首不含尾；无控股方不出行）
+    for sub in sorted(set(init_state) | {d["sub"] for d in deliveries}):
+        cur, seg_start = init_state.get(sub), start
+        for day, newc in sorted(changes.get(sub, [])):
+            if cur is not None and seg_start < day:
+                new_rows.append({"sub": sub, "ctl": cur, "start": seg_start, "end": day})
+            seg_start, cur = day, newc
+        if cur is not None:
+            new_rows.append({"sub": sub, "ctl": cur, "start": seg_start, "end": None})
+
+    new_rows = merge_adjacent(new_rows)
+    tag_origins(new_rows, base_rows, start)
+    errors = check_control_rows(new_rows)  # 沿用控股表校验
+    if errors:
+        return None, chain_log, errors
+    return new_rows, chain_log, []
+
+
+def do_rebuild(start, text, filename):
+    """生成重建草稿。返回 (rebuild_id, errors)；失败也留记录，现行表不受影响。"""
+    try:
+        recs = parse_csv(text, DELIVERY_ALIASES)
+    except ValueError as e:
+        return None, [f"交割 CSV 解析失败：{e}"]
+    deliveries, errors = parse_deliveries(recs)
+
+    db = get_db()
+    now = datetime.now().isoformat(timespec="seconds")
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        cur = db.execute(
+            "SELECT version FROM current_version WHERE table_name='control'").fetchone()
+        base_version = cur["version"] if cur else None
+        base_rows = []
+        if base_version is not None:
+            base_rows = [{"sub": r["subsidiary"], "ctl": r["controller"],
+                          "start": parse_date(r["start_date"]),
+                          "end": parse_date(r["end_date"]) if r["end_date"] else None}
+                         for r in db.execute(
+                             "SELECT subsidiary, controller, start_date, end_date"
+                             " FROM control_rows WHERE version=?", (base_version,))]
+        chain_log, new_rows = [], None
+        if not errors:
+            new_rows, chain_log, errors = rebuild_control(start, deliveries, base_rows)
+        detail = json.dumps(chain_log, ensure_ascii=False)
+        if errors:
+            db.execute(
+                "INSERT INTO rebuilds(created_at,start_date,base_version,filename,"
+                "delivery_rows,status,message,detail) VALUES(?,?,?,?,?,'failed',?,?)",
+                (now, start.isoformat(), base_version, filename, len(deliveries),
+                 "\n".join(errors)[:4000], detail))
+            db.execute("COMMIT")
+            return None, errors
+        cur = db.execute(
+            "INSERT INTO rebuilds(created_at,start_date,base_version,filename,"
+            "delivery_rows,status,message,detail) VALUES(?,?,?,?,?,'pending','',?)",
+            (now, start.isoformat(), base_version, filename, len(deliveries), detail))
+        rid = cur.lastrowid
+        db.executemany(
+            "INSERT INTO rebuild_rows VALUES(?,?,?,?,?,?)",
+            [(rid, r["sub"], r["ctl"], r["start"].isoformat(),
+              r["end"].isoformat() if r["end"] else None, r["origin"])
+             for r in new_rows])
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+    return rid, []
 
 
 # ---------------------------------------------------------------- 换报
@@ -449,6 +729,133 @@ def review(package_no):
     return render_template("review.html", package_no=package_no, sections=sections,
                            ledger_version=vers["ledger"], control_version=vers["control"],
                            lmeta=meta["ledger"], cmeta=meta["control"])
+
+
+# ---------------------------------------------------------------- 重建路由
+
+def current_control_version(db):
+    cur = db.execute(
+        "SELECT version FROM current_version WHERE table_name='control'").fetchone()
+    return cur["version"] if cur else None
+
+
+@app.route("/rebuild")
+def rebuild_home():
+    db = get_db()
+    rebuilds = db.execute("SELECT * FROM rebuilds ORDER BY id DESC LIMIT 30").fetchall()
+    return render_template("rebuild.html", rebuilds=rebuilds,
+                           control_version=current_control_version(db))
+
+
+def finish_rebuild(rid, errors):
+    if rid is None:
+        for e in errors:
+            flash(e, "error")
+        flash("重建失败，核查仍用现行控股表", "error")
+        return redirect(url_for("rebuild_home"))
+    flash(f"重建草稿 #{rid} 已生成，请核对交割串接与生成区间后发布", "ok")
+    return redirect(url_for("show_rebuild", rid=rid))
+
+
+@app.route("/rebuild", methods=["POST"])
+def rebuild_generate():
+    try:
+        start = parse_date(request.form.get("start_date", "").strip())
+    except ValueError:
+        flash("起算日格式无效，应为 YYYY-MM-DD", "error")
+        return redirect(url_for("rebuild_home"))
+    f = request.files.get("file")
+    if not f or not f.filename:
+        flash("请选择交割 CSV 文件", "error")
+        return redirect(url_for("rebuild_home"))
+    try:
+        text = f.read().decode("utf-8-sig")
+    except UnicodeDecodeError:
+        flash("文件须为 UTF-8 编码的 CSV", "error")
+        return redirect(url_for("rebuild_home"))
+    return finish_rebuild(*do_rebuild(start, text, f.filename))
+
+
+@app.route("/rebuild/sample/<name>", methods=["POST"])
+def rebuild_sample(name):
+    if name not in REBUILD_SAMPLES:
+        abort(404)
+    try:
+        start = parse_date(request.form.get("start_date", "").strip())
+    except ValueError:
+        flash("起算日格式无效，应为 YYYY-MM-DD", "error")
+        return redirect(url_for("rebuild_home"))
+    fname = REBUILD_SAMPLES[name]
+    with open(os.path.join(SAMPLE_DIR, fname), encoding="utf-8-sig") as f:
+        text = f.read()
+    return finish_rebuild(*do_rebuild(start, text, fname))
+
+
+@app.route("/rebuild/<int:rid>")
+def show_rebuild(rid):
+    db = get_db()
+    rb = db.execute("SELECT * FROM rebuilds WHERE id=?", (rid,)).fetchone()
+    if rb is None:
+        abort(404)
+    rows = db.execute(
+        "SELECT * FROM rebuild_rows WHERE rebuild_id=?"
+        " ORDER BY subsidiary, start_date", (rid,)).fetchall()
+    cur_v = current_control_version(db)
+    stale = rb["status"] == "pending" and cur_v != rb["base_version"]
+    chain_log = json.loads(rb["detail"]) if rb["detail"] else []
+    return render_template("rebuild_detail.html", rb=rb, rows=rows,
+                           chain_log=chain_log, stale=stale, current_version=cur_v)
+
+
+@app.route("/rebuild/<int:rid>/publish", methods=["POST"])
+def publish_rebuild(rid):
+    db = get_db()
+    now = datetime.now().isoformat(timespec="seconds")
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        rb = db.execute("SELECT * FROM rebuilds WHERE id=?", (rid,)).fetchone()
+        if rb is None:
+            db.execute("COMMIT")
+            abort(404)
+        if rb["status"] != "pending":
+            db.execute("COMMIT")
+            flash("该重建不是待核对状态，不能发布", "error")
+            return redirect(url_for("show_rebuild", rid=rid))
+        cur_v = current_control_version(db)
+        if cur_v != rb["base_version"]:
+            db.execute("COMMIT")
+            base_txt = f"v{rb['base_version']}" if rb["base_version"] is not None else "空表"
+            cur_txt = f"v{cur_v}" if cur_v is not None else "空表"
+            flash(f"发布被拒绝：该重建基于控股 {base_txt}，现行为 {cur_txt}，"
+                  "所据控股版已换下，请重新生成后再发布；核查仍用现行表", "error")
+            return redirect(url_for("show_rebuild", rid=rid))
+        rows = db.execute(
+            "SELECT subsidiary, controller, start_date, end_date"
+            " FROM rebuild_rows WHERE rebuild_id=?", (rid,)).fetchall()
+        version = (cur_v or 0) + 1
+        db.executemany(
+            "INSERT INTO control_rows VALUES(?,?,?,?,?)",
+            [(version, r["subsidiary"], r["controller"], r["start_date"], r["end_date"])
+             for r in rows])
+        db.execute(
+            "INSERT INTO current_version(table_name,version) VALUES('control',?)"
+            " ON CONFLICT(table_name) DO UPDATE SET version=excluded.version",
+            (version,))
+        base_txt = f"v{rb['base_version']}" if rb["base_version"] is not None else "空表"
+        db.execute(
+            "INSERT INTO versions(table_name,version,uploaded_at,filename,rows,status,message)"
+            " VALUES('control',?,?,?,?,'applied',?)",
+            (version, now, rb["filename"], len(rows),
+             f"由重建 #{rid} 发布（基于控股 {base_txt}，起算日 {rb['start_date']}，"
+             f"交割 {rb['delivery_rows']} 笔）"))
+        db.execute("UPDATE rebuilds SET status='published', message=? WHERE id=?",
+                   (f"已发布为控股 v{version}", rid))
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+    flash(f"重建 #{rid} 已发布：控股历史升为 v{version}（{len(rows)} 行）", "ok")
+    return redirect(url_for("index"))
 
 
 init_db()

@@ -1,0 +1,68 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card">
+  <h2>按交割流水重建控股历史</h2>
+  <form class="inline" method="post" action="{{ url_for('rebuild_generate') }}" enctype="multipart/form-data">
+    起算日 <input type="date" name="start_date" required>
+    <input type="file" name="file" accept=".csv" required>
+    <button class="btn" type="submit">生成重建草稿</button>
+  </form>
+  <p class="muted">
+    上传<b>自起算日当天起</b>的全量交割 CSV（UTF-8）：每笔含唯一交割号、交割日、子公司、
+    交割前控股方、交割后控股方（空白代表无控股方）；列名亦可用英文
+    （delivery_no/delivery_date/subsidiary/before_controller/after_controller）。<br>
+    规则：起算日前的历史照原表保留，自前一日控股状态接续；同一子公司一天最多 8 笔，
+    文件可乱序；当日全部交割须从交割前状态串成唯一顺序，只有最后一笔的结果从当天生效；
+    无法确定唯一顺序时会指出企业和日期。生成的区间含首不含尾并沿用控股表校验，
+    草稿核对无误后才发布换版。生成与核对期间可照常换报、查标包；
+    发布时若所据控股版已换下会被拒绝并提示重新生成；重建或发布失败，核查仍用现行表。
+    {% if control_version is none %}<br><b>当前尚无生效的控股表</b>，重建将基于空表生成。{% endif %}
+  </p>
+</div>
+
+<div class="card">
+  <h2>样例演示（重建并发布）</h2>
+  <ol>
+    <li>先在首页「载入示例控股 v1」（重建以当前生效的控股表为基版）；</li>
+    <li>起算日填 <code>2024-06-01</code>，上传
+      <a href="{{ url_for('download_sample', filename='deliveries_v1.csv') }}">deliveries_v1.csv</a>
+      （6 笔交割，文件乱序；E201 在 2024-07-01 有两笔需串接；E102 先失去控股方、次年再被控股），
+      或直接点击下方按钮一键试跑；</li>
+    <li>在草稿页核对「交割串接明细」与「重建后的控股区间」，确认后「发布」→ 控股表升版；</li>
+    <li>重查 PKG-001（E102 开标日已无上级，E101/E201 共用 E800）、PKG-003（E102/E301 共用 E800）；</li>
+    <li>换报其他控股表后再回到草稿页点「发布」，可见「所据控股版已换下，请重新生成」；</li>
+    <li>上传 <a href="{{ url_for('download_sample', filename='deliveries_bad.csv') }}">deliveries_bad.csv</a>
+      可见：2024-06-20 企业 E201 无法串接、2024-06-25 企业 E301 顺序不唯一，重建失败且现行表不变。</li>
+  </ol>
+  <form class="inline" method="post" action="{{ url_for('rebuild_sample', name='deliveries_v1') }}">
+    <input type="hidden" name="start_date" value="2024-06-01">
+    <button class="btn" type="submit">以起算日 2024-06-01 试跑示例交割</button>
+  </form>
+</div>
+
+<div class="card">
+  <h2>重建记录</h2>
+  {% if rebuilds %}
+  <table>
+    <tr><th>#</th><th>时间</th><th>起算日</th><th>所据控股版</th><th>文件</th><th>交割笔数</th><th>状态</th><th>说明</th><th></th></tr>
+    {% for r in rebuilds %}
+    <tr>
+      <td>{{ r.id }}</td>
+      <td>{{ r.created_at }}</td>
+      <td>{{ r.start_date }}</td>
+      <td>{{ 'v' ~ r.base_version if r.base_version is not none else '空表' }}</td>
+      <td>{{ r.filename }}</td>
+      <td>{{ r.delivery_rows }}</td>
+      <td>{% if r.status == 'pending' %}<span class="warn">待核对</span>
+          {% elif r.status == 'published' %}<span class="ok">已发布</span>
+          {% else %}<span class="warn">重建失败</span>{% endif %}</td>
+      <td class="muted" style="white-space:pre-line">{{ r.message }}</td>
+      <td><a href="{{ url_for('show_rebuild', rid=r.id) }}">查看 →</a></td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% else %}
+  <p class="muted">暂无重建记录。</p>
+  {% endif %}
+</div>
+{% endblock %}
