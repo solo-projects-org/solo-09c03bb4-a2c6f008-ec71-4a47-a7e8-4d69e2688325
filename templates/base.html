@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>投标方最终控股核查</title>
+<style>
+  body{font-family:system-ui,"PingFang SC","Microsoft YaHei",sans-serif;margin:0;background:#f5f6f8;color:#222}
+  header{background:#1f3a5f;color:#fff;padding:12px 24px}
+  header a{color:#fff;text-decoration:none}
+  main{max-width:1080px;margin:24px auto;padding:0 16px}
+  .card{background:#fff;border:1px solid #e2e5ea;border-radius:8px;padding:16px 20px;margin-bottom:16px}
+  table{border-collapse:collapse;width:100%}
+  th,td{border:1px solid #e2e5ea;padding:6px 10px;text-align:left;font-size:14px;vertical-align:top}
+  th{background:#f0f2f5}
+  .flash-ok{background:#e7f6e7;border:1px solid #9ed69e;padding:8px 12px;border-radius:6px;margin:6px 0}
+  .flash-error{background:#fdecec;border:1px solid #f0aeae;padding:8px 12px;border-radius:6px;margin:6px 0}
+  .btn{display:inline-block;background:#1f3a5f;color:#fff;border:none;padding:7px 14px;border-radius:6px;cursor:pointer;font-size:14px;text-decoration:none}
+  .btn:hover{background:#2a4f80}
+  .warn{color:#b30000;font-weight:600}
+  .ok{color:#1a7f37;font-weight:600}
+  .chain{font-family:ui-monospace,SFMono-Regular,monospace;font-size:13px}
+  h2{font-size:18px;margin:4px 0 12px}
+  h3{font-size:15px;margin:14px 0 8px}
+  .muted{color:#667;font-size:13px}
+  code{background:#eef2f7;padding:1px 5px;border-radius:4px}
+  form.inline{display:inline-block;margin-right:12px}
+</style>
+</head>
+<body>
+<header><a href="{{ url_for('index') }}"><b>采购复核 · 投标方最终控股核查</b></a></header>
+<main>
+{% with messages = get_flashed_messages(with_categories=true) %}
+  {% for cat, msg in messages %}<div class="flash-{{ cat }}">{{ msg }}</div>{% endfor %}
+{% endwith %}
+{% block content %}{% endblock %}
+</main>
+</body>
+</html>

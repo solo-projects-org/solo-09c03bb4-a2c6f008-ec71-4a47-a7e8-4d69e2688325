@@ -1,0 +1,104 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card">
+  <h2>当前生效版本</h2>
+  <table>
+    <tr><th>表</th><th>版号</th><th>上传时间</th><th>文件名</th><th>行数</th></tr>
+    {% for key, t in tables.items() %}
+    <tr>
+      <td>{{ t.label }}</td>
+      {% set c = current[key] %}
+      {% if c %}
+      <td>v{{ c.version }}</td><td>{{ c.uploaded_at }}</td><td>{{ c.filename }}</td><td>{{ c.rows }}</td>
+      {% else %}
+      <td colspan="4" class="muted">尚未换报</td>
+      {% endif %}
+    </tr>
+    {% endfor %}
+  </table>
+</div>
+
+<div class="card">
+  <h2>整表换报（CSV，UTF-8）</h2>
+  <form class="inline" method="post" action="{{ url_for('upload', table='ledger') }}" enctype="multipart/form-data">
+    <b>开标台账</b>（标包号、开标日、投标企业码）
+    <input type="file" name="file" accept=".csv" required>
+    <button class="btn" type="submit">换报台账</button>
+  </form>
+  <form class="inline" method="post" action="{{ url_for('upload', table='control') }}" enctype="multipart/form-data">
+    <b>控股历史</b>（子公司、控股方、生效起、生效止）
+    <input type="file" name="file" accept=".csv" required>
+    <button class="btn" type="submit">换报控股表</button>
+  </form>
+  <p class="muted">
+    生效区间含首不含尾，生效止留空表示至今；日期格式 YYYY-MM-DD；列名亦可用英文
+    （package_no/open_date/bidder_code、subsidiary/controller/start_date/end_date）。<br>
+    控股表换报前校验：同一企业同一日期至多一个控股方（跨年记录按区间校验）；任一日期形成控股环即退回。
+    校验失败注明日期和企业，整单退回，旧表继续生效。
+  </p>
+</div>
+
+<div class="card">
+  <h2>样例演示（换报流程）</h2>
+  <ol>
+    <li>点击「载入示例台账 v1」「载入示例控股 v1」；</li>
+    <li>打开 <a href="{{ url_for('review', package_no='PKG-001') }}">PKG-001</a>：E101、E102、E201 最终都受 E900 控制；</li>
+    <li>下载 <a href="{{ url_for('download_sample', filename='control_v2.csv') }}">control_v2.csv</a>（更正后的控股历史）并在上方换报 → 控股表升为 v2；</li>
+    <li>重查 PKG-001：E102 在开标日已无上级，仅剩 E101/E201 共用 E900；PKG-003 变为共用 E800 —— 旧标包用的即是更正后的历史；</li>
+    <li>上传 <a href="{{ url_for('download_sample', filename='control_bad.csv') }}">control_bad.csv</a>：因 2024-06-01 企业 E101 双控股方、2023-06-01 控股环 E201→E203→E201 被退回，旧表保留。</li>
+  </ol>
+  <form class="inline" method="post" action="{{ url_for('load_sample', name='ledger_v1') }}">
+    <button class="btn" type="submit">载入示例台账 v1</button>
+  </form>
+  <form class="inline" method="post" action="{{ url_for('load_sample', name='control_v1') }}">
+    <button class="btn" type="submit">载入示例控股 v1</button>
+  </form>
+  <p class="muted">
+    样例文件下载：
+    <a href="{{ url_for('download_sample', filename='ledger_v1.csv') }}">ledger_v1.csv</a>、
+    <a href="{{ url_for('download_sample', filename='ledger_v2.csv') }}">ledger_v2.csv</a>、
+    <a href="{{ url_for('download_sample', filename='control_v1.csv') }}">control_v1.csv</a>、
+    <a href="{{ url_for('download_sample', filename='control_v2.csv') }}">control_v2.csv</a>、
+    <a href="{{ url_for('download_sample', filename='control_bad.csv') }}">control_bad.csv</a>
+  </p>
+</div>
+
+<div class="card">
+  <h2>标包列表（当前台账）</h2>
+  {% if packages %}
+  <table>
+    <tr><th>标包号</th><th>开标日</th><th>投标方数</th><th></th></tr>
+    {% for p in packages %}
+    <tr>
+      <td>{{ p.package_no }}</td><td>{{ p.dates }}</td><td>{{ p.n }}</td>
+      <td><a href="{{ url_for('review', package_no=p.package_no) }}">核查 →</a></td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% else %}
+  <p class="muted">台账为空，请先换报或载入示例。</p>
+  {% endif %}
+</div>
+
+<div class="card">
+  <h2>换报记录</h2>
+  {% if history %}
+  <table>
+    <tr><th>#</th><th>表</th><th>版号</th><th>时间</th><th>文件名</th><th>结果</th><th>说明</th></tr>
+    {% for h in history %}
+    <tr>
+      <td>{{ h.id }}</td>
+      <td>{{ tables[h.table_name].label }}</td>
+      <td>{{ 'v' ~ h.version if h.version is not none else '—' }}</td>
+      <td>{{ h.uploaded_at }}</td>
+      <td>{{ h.filename }}</td>
+      <td>{% if h.status == 'applied' %}<span class="ok">已生效</span>{% else %}<span class="warn">已退回</span>{% endif %}</td>
+      <td class="muted" style="white-space:pre-line">{{ h.message }}</td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% else %}
+  <p class="muted">暂无换报记录。</p>
+  {% endif %}
+</div>
+{% endblock %}

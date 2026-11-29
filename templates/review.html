@@ -1,0 +1,46 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card">
+  <h2>标包 {{ package_no }} · 核查结果</h2>
+  <p class="muted">
+    本次核查快照：开标台账 <b>v{{ ledger_version }}</b>（{{ lmeta.uploaded_at }} 上传，{{ lmeta.filename }}）
+    ＋ 控股历史 <b>v{{ control_version }}</b>（{{ cmeta.uploaded_at }} 上传，{{ cmeta.filename }}）。
+    两表数据取自同一读事务，即为核查期间同时生效的版本；核查期间的换报不影响本页，
+    刷新后按新的生效版本重新核查。
+  </p>
+</div>
+
+{% for sec in sections %}
+<div class="card">
+  <h3>开标日 {{ sec.open_date }}</h3>
+  {% if sec.shared %}
+  <p class="warn">发现 {{ sec.shared|length }} 组投标方共用最终控股方：</p>
+  <ul>
+    {% for u, bs in sec.shared.items() %}
+    <li><b>{{ u }}</b> ← {{ bs|join('、') }}</li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="ok">未发现共用最终控股方的投标方。</p>
+  {% endif %}
+  <table>
+    <tr><th>投标企业码</th><th>控股链（开标日生效，逐级追至无上级）</th><th>最终控股方</th></tr>
+    {% for it in sec.rows %}
+    <tr>
+      <td>{{ it.bidder }}</td>
+      <td class="chain">
+        {{ it.chain|join(' → ') }}
+        {% if it.status == 'cycle' %}<span class="warn">（控股环，数据异常）</span>
+        {% elif it.status == 'conflict' %}<span class="warn">（同日多控股方，数据异常）</span>{% endif %}
+      </td>
+      <td>
+        {% if it.ultimate == it.bidder %}{{ it.ultimate }}（自身，无上级）
+        {% else %}<b>{{ it.ultimate }}</b>{% endif %}
+      </td>
+    </tr>
+    {% endfor %}
+  </table>
+</div>
+{% endfor %}
+<p><a href="{{ url_for('index') }}">← 返回标包列表</a></p>
+{% endblock %}

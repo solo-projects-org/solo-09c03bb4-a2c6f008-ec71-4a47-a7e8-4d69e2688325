@@ -1,0 +1,15 @@
+services:
+  web:
+    build: .
+    image: bid-control-review:latest
+    ports:
+      - "8000:8000"
+    volumes:
+      - appdata:/data
+    environment:
+      APP_DB: /data/app.db
+      SECRET_KEY: change-me-in-prod
+    restart: unless-stopped
+
+volumes:
+  appdata:
